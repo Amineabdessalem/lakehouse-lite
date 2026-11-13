@@ -132,13 +132,23 @@ class Lakehouse:
         return upserts, bad
 
     # -- gold ---------------------------------------------------------------
-    def build_gold(self) -> None:
+    def register_views(self) -> None:
+        """Expose every silver and gold table as a view; ``orders`` gains ``amount_eur``."""
+        for layer in ("silver", "gold"):
+            for f in (self.root / layer).glob("*.parquet"):
+                self.db.execute(f"CREATE OR REPLACE TEMP VIEW {f.stem} AS SELECT * FROM read_parquet('{f}')")
         silver = self.root / "silver" / "orders.parquet"
-        fx = " ".join(f"WHEN '{c}' THEN {r}" for c, r in FX_TO_EUR.items())
-        self.db.execute(f"""
-            CREATE OR REPLACE TEMP VIEW orders AS
-            SELECT *, round(amount * CASE currency {fx} END, 2) AS amount_eur FROM read_parquet('{silver}')
-        """)
+        if silver.exists():
+            fx = " ".join(f"WHEN '{c}' THEN {r}" for c, r in FX_TO_EUR.items())
+            self.db.execute(f"""
+                CREATE OR REPLACE TEMP VIEW orders AS
+                SELECT *, round(amount * CASE currency {fx} END, 2) AS amount_eur FROM read_parquet('{silver}')
+            """)
+        if not (self.root / "silver" / "quarantine.parquet").exists():
+            self.db.execute("CREATE OR REPLACE TEMP VIEW quarantine AS SELECT NULL::VARCHAR AS reason WHERE false")
+
+    def build_gold(self) -> None:
+        self.register_views()
         gold = self.root / "gold"
         queries = {
             "daily_revenue": """
@@ -171,8 +181,6 @@ class Lakehouse:
         return RunStats(len(batches), skipped, bronze_rows, upserts, bad)
 
     def query(self, sql: str) -> list[tuple]:
-        """Run SQL with views for every silver and gold table."""
-        for layer in ("silver", "gold"):
-            for f in (self.root / layer).glob("*.parquet"):
-                self.db.execute(f"CREATE OR REPLACE TEMP VIEW {f.stem} AS SELECT * FROM read_parquet('{f}')")
+        """Run SQL against the silver and gold views (see ``register_views``)."""
+        self.register_views()
         return self.db.execute(sql).fetchall()
