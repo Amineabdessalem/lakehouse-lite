@@ -72,3 +72,16 @@ def test_changed_file_is_reingested(tmp_path):
     (land / "a.jsonl").write_text(json.dumps({**row, "status": "paid", "updated_at": "2026-01-01T01:00:00Z"}))
     assert lh.run(land).files_ingested == 1
     assert lh.query("SELECT status FROM orders") == [("paid",)]
+
+
+def test_fx_uses_the_rate_valid_on_the_order_day(tmp_path, landing):
+    lh = Lakehouse(tmp_path / "lake")
+    lh.run(landing)
+    rows = lh.query(
+        "SELECT cast(updated_at AS DATE) AS day, amount, amount_eur FROM orders "
+        "WHERE currency = 'USD' AND amount_eur IS NOT NULL"
+    )
+    assert rows, "expected USD orders in the demo data"
+    for day, amount, amount_eur in rows:
+        expected = 0.95 if day >= date(2026, 1, 3) else 0.92
+        assert amount_eur == pytest.approx(round(amount * expected, 2), abs=0.01)

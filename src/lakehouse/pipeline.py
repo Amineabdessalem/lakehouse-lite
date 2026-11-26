@@ -19,8 +19,17 @@ from pathlib import Path
 
 import duckdb
 
-# Fixed demo rates; a real pipeline would join a dated FX table.
-FX_TO_EUR = {"EUR": 1.0, "USD": 0.92, "GBP": 1.17, "TND": 0.30}
+# Dated FX table: (valid_from, currency, EUR per unit). An order uses the latest rate whose
+# valid_from is on or before the order's day. The rates are demo values, not market data;
+# replace or extend this list with a real rate feed.
+FX_RATES: list[tuple[str, str, float]] = [
+    ("2000-01-01", "EUR", 1.0),
+    ("2000-01-01", "USD", 0.92),
+    ("2000-01-01", "GBP", 1.17),
+    ("2000-01-01", "TND", 0.30),
+    ("2026-01-03", "USD", 0.95),  # demo change so history shows up in the data
+]
+FX_TO_EUR = {c: r for d, c, r in FX_RATES}  # latest rate per currency, kept for reference
 VALID_STATUS = ("created", "paid", "shipped", "refunded")
 
 
@@ -139,10 +148,20 @@ class Lakehouse:
                 self.db.execute(f"CREATE OR REPLACE TEMP VIEW {f.stem} AS SELECT * FROM read_parquet('{f}')")
         silver = self.root / "silver" / "orders.parquet"
         if silver.exists():
-            fx = " ".join(f"WHEN '{c}' THEN {r}" for c, r in FX_TO_EUR.items())
+            values = ", ".join(f"(DATE '{d}', '{c}', {r})" for d, c, r in FX_RATES)
+            self.db.execute(
+                f"CREATE OR REPLACE TEMP TABLE fx_rates AS "
+                f"SELECT * FROM (VALUES {values}) t(valid_from, currency, to_eur)"
+            )
             self.db.execute(f"""
                 CREATE OR REPLACE TEMP VIEW orders AS
-                SELECT *, round(amount * CASE currency {fx} END, 2) AS amount_eur FROM read_parquet('{silver}')
+                SELECT o.*, round(o.amount * fx.to_eur, 2) AS amount_eur
+                FROM read_parquet('{silver}') o
+                LEFT JOIN LATERAL (
+                    SELECT to_eur FROM fx_rates
+                    WHERE fx_rates.currency = o.currency AND fx_rates.valid_from <= cast(o.updated_at AS DATE)
+                    ORDER BY valid_from DESC LIMIT 1
+                ) fx ON true
             """)
         if not (self.root / "silver" / "quarantine.parquet").exists():
             self.db.execute("CREATE OR REPLACE TEMP VIEW quarantine AS SELECT NULL::VARCHAR AS reason WHERE false")
